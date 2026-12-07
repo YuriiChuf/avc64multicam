@@ -12,8 +12,9 @@ AVC64DVRsync.py
 
 · помечает файлы без пары и повреждённые (незавершённые при обрыве питания) цветом в списке.
 
-
 Что требуется для работы:
 pip install python-vlc
+
 VLC 3.0.x x64 если Python x64
+
 ffprobe Проверка файлов в kdenlive или winget install Gyan.FFmpeg
