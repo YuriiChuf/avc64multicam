@@ -3,6 +3,11 @@ import os, sys, time, re, subprocess, threading
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 import vlc
+import ctypes
+user32 = ctypes.windll.user32
+WM_SIZE = 0x0005
+SWP_NOMOVE = 0x0002
+SWP_NOZORDER = 0x0004
 
 # ---------- настройки ----------
 VIDEO_EXTS = {".mov", ".mp4", ".avi", ".mkv", ".m4v", ".ts", ".mts",
@@ -32,7 +37,7 @@ FFPROBE_DIR = os.path.dirname(FFPROBE)
 
 _ff_env = os.environ.copy()
 _ff_env["PATH"] = FFPROBE_DIR + os.pathsep + _ff_env.get("PATH", "")
-
+alive = {"v": True}
 
 def is_video(name):
     return os.path.splitext(name)[1].lower() in VIDEO_EXTS
@@ -84,12 +89,10 @@ def file_key(name):
                     return norm
     return base
 
-
 def display_key(k):
     if len(k) == 14 and k.isdigit():
         return f"{k[0:4]}-{k[4:6]}-{k[6:8]} {k[8:10]}:{k[10:12]}:{k[12:14]}"
     return k
-
 
 # ---------- ffprobe ----------
 def _run_ffprobe(args, timeout=5):
@@ -99,7 +102,6 @@ def _run_ffprobe(args, timeout=5):
         cwd=FFPROBE_DIR, env=_ff_env,
         creationflags=subprocess.CREATE_NO_WINDOW if sys.platform.startswith("win") else 0,
     )
-
 
 def probe_ok(path):
     if not path or not os.path.isfile(path):
@@ -167,7 +169,7 @@ def wizard_pick_channels(root_win, subs):
     return result["chosen"]
 
 def key_to_sec(k):
-    """YYYYMMDDHHMMSS -> условные секунды (можно через datetime)."""
+    """YYYYMMDDHHMMSS -> условные секунды."""
     if len(k) != 14 or not k.isdigit():
         return None
     try:
@@ -315,6 +317,9 @@ for i in range(len(CHANNELS)):
     video_frame.grid_columnconfigure(c, weight=1)
     frames.append(f)
 
+full_frame = tk.Frame(video_frame, bg="black")
+full_frame.grid(row=0, column=0, rowspan=2, columnspan=2, sticky="nsew")
+full_frame.grid_remove() 
 bar = tk.Frame(right)
 bar.pack(fill="x", side="bottom")
 
@@ -340,21 +345,56 @@ for i, p in enumerate(players):
     else:
         p.set_xwindow(wid)
 
+def poke_vlc_resize(hwnd_frame, w, h):
+    child = user32.FindWindowExW(hwnd_frame, 0, None, None)
+    if child:
+        user32.SetWindowPos(child, 0, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER)
+        user32.SendMessageW(child, WM_SIZE, 0, 0)
+        
+# ---------- разворот по клику на кнопку ----------
+def toggle_maximize(i):
+    if state.get("maximized") == i:
+        # возврат
+        for k in range(len(CHANNELS)):
+            frames[k].place_forget()
+        for k in range(len(CHANNELS)):
+            r, c = divmod(k, 2)
+            frames[k].grid(row=r, column=c, sticky="nsew",
+                           padx=1, pady=1, rowspan=1, columnspan=1)
+        state["maximized"] = None
+    else:
+        # разворот
+        for k in range(len(CHANNELS)):
+            frames[k].grid_forget()
+        frames[i].place(x=0, y=0, relwidth=1, relheight=1)
+        frames[i].lift()
+        state["maximized"] = i
+    video_frame.update()
+    root.update()
+    def poke():
+        f = frames[i] if state.get("maximized") is not None else None
+        if f:
+            poke_vlc_resize(f.winfo_id(), f.winfo_width(), f.winfo_height())
+    root.after(200, poke)
+    
 # ---------- проверка битых ----------
 bad_files = set()
 checked_files = set()
 checking = {"v": True}
 
-
 def mark_bad(i):
-    bad_files.add(i)
-    checked_files.add(i)
-    listbox.itemconfig(i, {"fg": "gray"})
-
+    try:
+        bad_files.add(i)
+        checked_files.add(i)
+        listbox.itemconfig(i, {"fg": "gray"})
+    except Exception:
+        pass
 
 def check_files_async():
     def worker():
         for i, k in enumerate(KEYS):
+            if not alive["v"]:
+                return
             ok = True
             for ch in CHANNELS:
                 p = path_for(ch, k)
@@ -363,11 +403,14 @@ def check_files_async():
                 if not probe_ok(p):
                     ok = False
                     break
+            if not alive["v"]:
+                return
             if not ok:
                 root.after(0, lambda idx=i: mark_bad(idx))
             else:
                 root.after(0, lambda idx=i: checked_files.add(idx))
-        root.after(0, lambda: checking.__setitem__("v", False))
+        if alive["v"]:
+            root.after(0, lambda: checking.__setitem__("v", False))
     threading.Thread(target=worker, daemon=True).start()
 
 
@@ -376,34 +419,45 @@ check_files_async()
 # ---------- звук ----------
 audio_vars = []
 audio_checkbuttons = []
+auto_audio_var = tk.BooleanVar(value=True)
 
 state = {"idx": 0, "paused": False, "updating": False,
-         "ready": False, "advancing": False, "unmuting": False}
+         "ready": False, "advancing": False, "unmuting": False,
+         "maximized": None}
 
+def apply_audio(current_key):
+    present = [i for i, ch in enumerate(CHANNELS) if path_for(ch, current_key) is not None]
+    if not present:
+        return
 
-def apply_audio():
+    if auto_audio_var.get():
+        active = {present[0]}
+    else:
+        active = {i for i in present if audio_vars[i].get()}
+
     for i, p in enumerate(players):
-        if audio_vars[i].get():
+        if i in active:
             p.audio_set_mute(0)
             p.audio_set_volume(100)
         else:
             p.audio_set_mute(1)
 
+def on_auto_toggle():
+    for cb in audio_checkbuttons:
+        cb.config(state="disabled" if auto_audio_var.get() else "normal")
+    apply_audio(KEYS[state["idx"]])
 
 def make_audio_toggle(i):
     v = tk.BooleanVar(value=(i == 0))
     def on_toggle(idx=i, var=v):
-        p = players[idx]
-        if var.get():
-            p.audio_set_mute(0)
-            p.audio_set_volume(100)
-        else:
-            p.audio_set_mute(1)
+        if auto_audio_var.get():
+            auto_audio_var.set(False)
+            on_auto_toggle()
+        apply_audio(KEYS[state["idx"]])
     cb = tk.Checkbutton(audio_frame, text=CHANNELS[i], variable=v, command=on_toggle)
     cb.pack(side="left", padx=2)
     audio_vars.append(v)
     audio_checkbuttons.append(cb)
-
 
 # ---------- загрузка ----------
 def load(idx):
@@ -448,9 +502,13 @@ def load(idx):
     listbox.selection_clear(0, "end")
     listbox.selection_set(idx)
     listbox.see(idx)
+    for i, ch in enumerate(CHANNELS):
+        present = path_for(ch, key) is not None
+        audio_checkbuttons[i].config(
+            state="normal" if present and not auto_audio_var.get() else "disabled"
+        )
 
     _wait_ready(time.time(), key)
-
 
 def _wait_ready(t0, key):
     present = [i for i, ch in enumerate(CHANNELS) if path_for(ch, key) is not None]
@@ -469,7 +527,6 @@ def _wait_ready(t0, key):
         return
     root.after(50, lambda: _wait_ready(t0, key))
 
-
 def _start_all():
     for p in players:
         p.set_time(0)
@@ -482,7 +539,6 @@ def _start_all():
     root.after(200, _resync)
     root.after(300, _maybe_unmute)
 
-
 def _resync():
     times = [p.get_time() for p in players if p.get_length() > 0]
     if not times:
@@ -491,7 +547,6 @@ def _resync():
     for p in players:
         if p.get_length() > 0 and abs(p.get_time() - t) > 60:
             p.set_time(t)
-
 
 def _maybe_unmute(t_start=None):
     if t_start is None:
@@ -505,29 +560,25 @@ def _maybe_unmute(t_start=None):
     spread = (max(times) - min(times)) if times else 0
     if playing and spread <= 80:
         state["unmuting"] = True
-        apply_audio()
+        apply_audio(KEYS[state["idx"]])
         return
     if time.time() - t_start > 3.0:
         state["unmuting"] = True
-        apply_audio()
+        apply_audio(KEYS[state["idx"]])
         return
     root.after(50, lambda: _maybe_unmute(t_start))
-
 
 # ---------- управление ----------
 def next_file(_=None):
     load(state["idx"] + 1)
 
-
 def prev_file(_=None):
     load(state["idx"] - 1)
-
 
 def toggle_pause(_=None):
     state["paused"] = not state["paused"]
     for p in players:
         p.set_pause(1 if state["paused"] else 0)
-
 
 def seek_abs(value):
     if state["updating"]:
@@ -539,12 +590,10 @@ def seek_abs(value):
     for p in players:
         p.set_time(t)
 
-
 def seek_rel(delta_ms):
     t = players[0].get_time()
     for p in players:
         p.set_time(max(0, t + delta_ms))
-
 
 def on_list_select(_=None):
     sel = listbox.curselection()
@@ -574,7 +623,6 @@ def on_list_select(_=None):
     if idx != state["idx"]:
         load(idx)
 
-
 listbox.bind("<<ListboxSelect>>", on_list_select)
 
 time_slider = ttk.Scale(bar, from_=0, to=1000, orient="horizontal", command=seek_abs)
@@ -588,11 +636,27 @@ ttk.Button(btn_bar, text="⏪ -5с",   command=lambda: seek_rel(-5000)).pack(sid
 ttk.Button(btn_bar, text="⏯ Пауза", command=toggle_pause).pack(side="left", padx=2)
 ttk.Button(btn_bar, text="⏩ +5с",   command=lambda: seek_rel(5000)).pack(side="left", padx=2)
 ttk.Button(btn_bar, text="След ⏭",  command=next_file).pack(side="left", padx=2)
+expand_panel = tk.Frame(btn_bar)
+expand_panel.pack(side="left", padx=(16, 2))
 
+expand_buttons = []
+for i in range(len(CHANNELS)):
+    r, c = divmod(i, 2)
+    b = ttk.Button(expand_panel, text=CHANNELS[i], width=6,
+                   command=lambda idx=i: toggle_maximize(idx))
+    b.grid(row=r, column=c, padx=2, pady=1)
+    expand_buttons.append(b)
+    
 audio_frame = tk.Frame(btn_bar)
 audio_frame.pack(side="left", padx=(20, 2))
+
+cb_auto = tk.Checkbutton(audio_frame, text="Авто", variable=auto_audio_var,
+                         command=on_auto_toggle)
+cb_auto.pack(side="left", padx=(0, 6))
+
 for i in range(len(CHANNELS)):
     make_audio_toggle(i)
+    audio_checkbuttons[i].config(state="disabled")
 
 time_label = tk.Label(btn_bar, text="00:00 / 00:00")
 time_label.pack(side="right", padx=6)
@@ -635,7 +699,12 @@ root.bind("<Control-Right>", lambda e: seek_rel(5000))
 root.bind("<Control-Left>",  lambda e: seek_rel(-5000))
 root.bind("<Escape>",        lambda e: root.attributes("-fullscreen", False))
 
-root.protocol("WM_DELETE_WINDOW", lambda: (root.destroy(), sys.exit(0)))
+def on_close():
+    alive["v"] = False
+    root.destroy()
+    sys.exit(0)
+
+root.protocol("WM_DELETE_WINDOW", on_close)
 
 load(0)
 tick()
