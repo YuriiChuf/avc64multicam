@@ -4,12 +4,14 @@ import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 import vlc
 import ctypes
+from PIL import Image
 user32 = ctypes.windll.user32
 WM_SIZE = 0x0005
 SWP_NOMOVE = 0x0002
 SWP_NOZORDER = 0x0004
 
 # ---------- настройки ----------
+snapshot_dir = {"path": None}
 VIDEO_EXTS = {".mov", ".mp4", ".avi", ".mkv", ".m4v", ".ts", ".mts",
               ".m2ts", ".264", ".h264", ".dav", ".flv", ".wmv", ".mpg", ".mpeg"}
 def _find_ffprobe():
@@ -21,7 +23,6 @@ def _find_ffprobe():
     for c in candidates:
         if os.path.isfile(c):
             return c
-    # последняя попытка — из PATH
     import shutil
     p = shutil.which("ffprobe")
     if p:
@@ -42,10 +43,8 @@ alive = {"v": True}
 def is_video(name):
     return os.path.splitext(name)[1].lower() in VIDEO_EXTS
 
-
 # ---------- разбор даты-времени ----------
 RE_GROUP = re.compile(r"\d+")
-
 
 def _parse_datetime(digits):
     """Из строки цифр (12 или 14) собирает нормализованный ключ YYYYMMDDHHMMSS.
@@ -70,7 +69,6 @@ def _parse_datetime(digits):
             continue
         return f"{y}{mo}{da}{h}{mi}{se}"
     return None
-
 
 def file_key(name):
     """Возвращает нормализованный момент YYYYMMDDHHMMSS,
@@ -126,14 +124,12 @@ def probe_ok(path):
     except ValueError:
         return False
 
-
 try:
     _r = _run_ffprobe(["-version"], timeout=3)
     if _r.returncode != 0:
         raise RuntimeError
 except Exception:
     sys.exit(f"ffprobe не запускается: {FFPROBE}")
-
 
 # ---------- мастер ----------
 def wizard_pick_root(root_win):
@@ -147,7 +143,6 @@ def wizard_pick_root(root_win):
         messagebox.showerror("Ошибка", "В папке нет подпапок", parent=root_win)
         return None
     return d, subs
-
 
 def wizard_pick_channels(root_win, subs):
     win = tk.Toplevel(root_win)
@@ -169,7 +164,7 @@ def wizard_pick_channels(root_win, subs):
     return result["chosen"]
 
 def key_to_sec(k):
-    """YYYYMMDDHHMMSS -> условные секунды."""
+    """YYYYMMDDHHMMSS -> условные секунды (можно через datetime)."""
     if len(k) != 14 or not k.isdigit():
         return None
     try:
@@ -276,13 +271,11 @@ except tk.TclError:
     root.attributes("-fullscreen", True)
 root.minsize(900, 600)
 
-
 def path_for(ch, key):
     fn = CATALOGS.get(ch, {}).get(key)
     if not fn:
         return None
     return os.path.join(BASE, ch, fn)
-
 
 # ---------- интерфейс ----------
 left = tk.Frame(root, width=300)
@@ -413,7 +406,6 @@ def check_files_async():
             root.after(0, lambda: checking.__setitem__("v", False))
     threading.Thread(target=worker, daemon=True).start()
 
-
 check_files_async()
 
 # ---------- звук ----------
@@ -446,6 +438,7 @@ def on_auto_toggle():
     for cb in audio_checkbuttons:
         cb.config(state="disabled" if auto_audio_var.get() else "normal")
     apply_audio(KEYS[state["idx"]])
+
 
 def make_audio_toggle(i):
     v = tk.BooleanVar(value=(i == 0))
@@ -538,6 +531,7 @@ def _start_all():
     state["ready"] = True
     root.after(200, _resync)
     root.after(300, _maybe_unmute)
+    apply_display_mode()
 
 def _resync():
     times = [p.get_time() for p in players if p.get_length() > 0]
@@ -657,6 +651,145 @@ cb_auto.pack(side="left", padx=(0, 6))
 for i in range(len(CHANNELS)):
     make_audio_toggle(i)
     audio_checkbuttons[i].config(state="disabled")
+    
+# fit / stretch16 / crop16   
+mode_frame = tk.Frame(btn_bar)
+mode_frame.pack(side="left", padx=(20, 2))
+display_mode = tk.StringVar(value="stretch16") 
+
+DISPLAY_MODES = [
+    ("Как есть", "fit"),
+    ("Растянуть 16:9", "stretch16"),
+    ("Обрезать до 16:9", "crop16"),
+]
+tk.Label(mode_frame, text="Вид:").pack(side="left")
+cb_mode = ttk.Combobox(mode_frame, state="readonly", width=16,
+                       values=[t for t, _ in DISPLAY_MODES])
+_default_idx = next((i for i, (_, v) in enumerate(DISPLAY_MODES)
+                     if v == display_mode.get()), 0)
+cb_mode.current(_default_idx)
+cb_mode.pack(side="left", padx=(4, 0))
+
+def on_mode_change(_event=None):
+    idx = cb_mode.current()
+    if 0 <= idx < len(DISPLAY_MODES):
+        display_mode.set(DISPLAY_MODES[idx][1])
+        apply_display_mode()
+
+cb_mode.bind("<<ComboboxSelected>>", on_mode_change)
+
+
+def apply_display_mode():
+    mode = display_mode.get()
+    for p in players:
+        if p.get_length() <= 0:
+            continue
+        try:
+            if mode == "fit":
+                p.video_set_aspect_ratio(None)
+                p.video_set_crop_geometry(None)
+            elif mode == "stretch16":
+                p.video_set_aspect_ratio("16:9")
+                p.video_set_crop_geometry(None)
+            elif mode == "crop16":
+                p.video_set_aspect_ratio(None)
+                p.video_set_crop_geometry("16:9")
+        except Exception:
+            pass
+
+def apply_display_to_image(path, mode):
+    """Приводит сохранённый кадр к тому же виду, что VLC показывает на экране."""
+    if mode == "fit":
+        return path
+    im = Image.open(path)
+    w, h = im.size
+
+    if mode == "stretch16":
+        # растянуть до 16:9, сохраняя ширину (или высоту — как VLC в окне)
+        target_h = int(w * 9 / 16)
+        im2 = im.resize((w, target_h), Image.LANCZOS)
+        im2.save(path)
+        return path
+
+    if mode == "crop16":
+        # обрезать по центру до 16:9
+        target_h = int(w * 9 / 16)
+        if target_h <= h:
+            top = (h - target_h) // 2
+            im2 = im.crop((0, top, w, top + target_h))
+        else:
+            target_w = int(h * 16 / 9)
+            left = (w - target_w) // 2
+            im2 = im.crop((left, 0, left + target_w, h))
+        im2.save(path)
+        return path
+
+    return path
+
+def save_frame():
+    import datetime
+    from PIL import Image
+
+    active = [i for i, p in enumerate(players) if p.get_length() > 0]
+    if state.get("maximized") is not None:
+        active = [state["maximized"]]
+    if not active:
+        root.title("Нет активных каналов")
+        return
+
+    was_playing = not state.get("paused", False)
+    if was_playing:
+        for i in active:
+            players[i].set_pause(1)
+        state["paused"] = True
+
+    if not snapshot_dir["path"] or not os.path.isdir(snapshot_dir["path"]):
+        d = filedialog.askdirectory(parent=root, title="Куда сохранять снимки?")
+        if not d:
+            if was_playing:
+                for i in active:
+                    players[i].set_pause(0)
+                state["paused"] = False
+            return
+        snapshot_dir["path"] = d
+
+    outdir = snapshot_dir["path"]
+    ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    subdir = os.path.join(outdir, f"frame_{ts}")
+    os.makedirs(subdir, exist_ok=True)
+
+    def take():
+        paths = {}
+        for i in active:
+            path = os.path.join(subdir, f"{CHANNELS[i]}.png")
+            players[i].video_take_snapshot(0, path, 0, 0)
+            paths[i] = path
+
+        def check():
+            missing = [p for p in paths.values() if not os.path.isfile(p)]
+            if missing and time.time() - t0 < 5.0:
+                root.after(100, check)
+                return
+            mode = display_mode.get()
+            for p in paths.values():
+                if os.path.isfile(p):
+                    try:
+                        apply_display_to_image(p, mode)
+                    except Exception:
+                        pass
+            # 4. снять с паузы, если ставили
+            if was_playing:
+                for i in active:
+                    players[i].set_pause(0)
+                state["paused"] = False
+            ok = len([p for p in paths.values() if os.path.isfile(p)])
+            root.title(f"Сохранено {ok}/{len(paths)} → {subdir}")
+        t0 = time.time()
+        root.after(150, check)
+
+    root.after(150, take)
+
+ttk.Button(btn_bar, text="📷 Кадр", command=save_frame).pack(side="left", padx=(12, 2))
 
 time_label = tk.Label(btn_bar, text="00:00 / 00:00")
 time_label.pack(side="right", padx=6)
@@ -665,7 +798,6 @@ time_label.pack(side="right", padx=6)
 def fmt(ms):
     s = max(0, ms // 1000)
     return f"{s // 60:02d}:{s % 60:02d}"
-
 
 def tick():
     if players:
@@ -687,10 +819,8 @@ def tick():
                 root.after(300, _advance)
     root.after(300, tick)
 
-
 def _advance():
     next_file()
-
 
 root.bind("<Right>",         lambda e: next_file())
 root.bind("<Left>",          lambda e: prev_file())
